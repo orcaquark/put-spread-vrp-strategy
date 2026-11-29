@@ -1,11 +1,7 @@
-"""Trend and relative-strength signals for a multi-asset long-only book.
+"""Trend and relative-strength signals for a multi-asset long-only book."""
 
-All functions read a price DataFrame (rows = completed daily closes, columns = tickers)
-and return a value per ticker computed from the final row. No QuantConnect dependency,
-so every function can be tested offline.
-"""
-
-from __future__ import annotations
+from AlgorithmImports import *
+# Trend and relative-strength signals for a multi-asset long-only book.
 
 import numpy as np
 import pandas as pd
@@ -34,12 +30,6 @@ def tsmom_score(
     lam: float = 0.94,
     k: float = 2.0,
 ) -> pd.Series:
-    """Time-series momentum in [0, 1].
-
-    For each lookback L: z = L-day return / (daily vol * sqrt(L)); score = tanh(k * z).
-    Scores average across lookbacks; negatives clip to zero (long-only).
-    Assets with fewer than two usable lookbacks score zero.
-    """
     daily_vol = ewma_vol_ann(log_returns(prices), lam) / np.sqrt(TRADING_DAYS)
     last = prices.iloc[-1]
     scores = pd.DataFrame(np.nan, index=prices.columns, columns=list(lookbacks))
@@ -52,7 +42,6 @@ def tsmom_score(
 
     mean = scores.mean(axis=1, skipna=True)
     mean[scores.notna().sum(axis=1) < 2] = 0.0
-
     return mean.fillna(0.0).clip(lower=0.0)
 
 
@@ -60,7 +49,6 @@ def ma_score(
     prices: pd.DataFrame,
     windows: tuple[int, ...] = (50, 100, 200),
 ) -> pd.Series:
-    """Fraction of moving averages (including today's close) that price sits above."""
     last = prices.iloc[-1]
     flags = pd.DataFrame(np.nan, index=prices.columns, columns=list(windows))
 
@@ -71,7 +59,6 @@ def ma_score(
 
     out = flags.mean(axis=1, skipna=True)
     out[flags.notna().sum(axis=1) < 2] = 0.0
-
     return out.fillna(0.0)
 
 
@@ -79,31 +66,30 @@ def relative_strength_tilt(
     prices: pd.DataFrame,
     lookback: int = 126,
     skip: int = 21,
-    lam: float = 0.94,
     lo: float = 0.7,
     hi: float = 1.3,
 ) -> pd.Series:
-    """Cross-sectional momentum tilt in [lo, hi].
-
-    Ranks vol-adjusted return over [t-skip-lookback, t-skip]. Skipping the latest month
-    avoids short-term reversal. Assets without enough history get a neutral tilt of 1.0.
-    """
+    """Cross-sectional momentum tilt in [lo, hi] using window-matched volatility."""
     tilt = pd.Series(1.0, index=prices.columns)
 
     if len(prices) <= lookback + skip:
         return tilt
 
-    ann_vol = ewma_vol_ann(log_returns(prices), lam)
-    ret = prices.iloc[-1 - skip] / prices.iloc[-1 - skip - lookback] - 1.0
-    adj = (ret / ann_vol).replace([np.inf, -np.inf], np.nan).dropna()
+    end_idx = len(prices) - 1 - skip
+    start_idx = end_idx - lookback
+    window_px = prices.iloc[start_idx : end_idx + 1]
+
+    ret = window_px.iloc[-1] / window_px.iloc[0] - 1.0
+    window_vol = log_returns(window_px).std() * np.sqrt(TRADING_DAYS)
+    adj = (ret / window_vol).replace([np.inf, -np.inf], np.nan).dropna()
 
     if len(adj) < 3:
         return tilt
 
     pct = adj.rank(pct=True)
-    pct = (pct - pct.min()) / max(pct.max() - pct.min(), 1e-9)
+    span = max(float(pct.max() - pct.min()), 1e-9)
+    pct = (pct - float(pct.min())) / span
     tilt.loc[pct.index] = lo + (hi - lo) * pct
-
     return tilt
 
 
@@ -119,11 +105,6 @@ def trend_signal(
     tilt_hi: float = 1.3,
     cap: float = 1.3,
 ) -> pd.Series:
-    """Blend momentum and MA trend, then apply the relative-strength tilt.
-
-    Trend alone is in [0, 1]. The tilt scales it by [tilt_lo, tilt_hi]. A zero trend
-    score always stays zero, so a tilt never opens a position in a downtrend.
-    """
     trend = (
         w_tsmom * tsmom_score(prices, lookbacks)
         + (1.0 - w_tsmom) * ma_score(prices, ma_windows)

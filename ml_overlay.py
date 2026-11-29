@@ -1,35 +1,28 @@
-"""Crash-probability overlay.
+"""Calibrated crash-probability and volatility-regime overlay."""
 
-Target:   y_t = 1 if SPY's return over the next `horizon` sessions is <= `threshold`.
-Features: momentum, trend distance, realized-vol level and ratio, drawdown from the
-          252-day high, VIX level / change / z-score, VIX-minus-realized-vol spread,
-          and stock-bond correlation.
-Models:   regularized logistic regression, shallow gradient boosting, or their average.
-Scaling:  m = clip((base_rate / p) ** alpha, m_min, 1). m is 1 when predicted crash risk
-          is at or below the training base rate and falls as p rises.
-
-Leakage control: a row is trainable only if its label window (t+1 .. t+horizon) has
-completed, so the last `horizon` rows are always excluded from training (purge).
-Models are refit on an expanding window by the caller, not here.
-
-No QuantConnect dependency. scikit-learn is imported lazily; if it is missing, `fit`
-returns False and `scale` returns 1.0.
-"""
-
-from __future__ import annotations
+from AlgorithmImports import *
+# Calibrated crash-probability and volatility-regime overlay.
 
 import numpy as np
 import pandas as pd
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import roc_auc_score
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 
 TRADING_DAYS = 252
-FEATURE_TAIL = 330   # rows needed to compute the longest rolling feature
+FEATURE_TAIL = 330
 
 
 def _unique(s: pd.Series) -> pd.Series:
-    """Drop NaNs and duplicate index labels (keep the last), sorted by date."""
     s = s.dropna()
-
     return s[~s.index.duplicated(keep="last")].sort_index()
+
+
+def _logit(p: np.ndarray) -> np.ndarray:
+    p_clip = np.clip(p, 1e-4, 1.0 - 1e-4)
+    return np.log(p_clip / (1.0 - p_clip)).reshape(-1, 1)
 
 
 def build_features(
@@ -43,7 +36,6 @@ def build_features(
     r = np.log(spx).diff()
 
     f = pd.DataFrame(index=idx)
-
     for n in (5, 21, 63, 126):
         f[f"r{n}"] = np.log(spx / spx.shift(n))
 
@@ -74,7 +66,6 @@ def build_labels(spx: pd.Series, horizon: int, threshold: float) -> pd.Series:
     fwd = spx.shift(-horizon) / spx - 1.0
     y = (fwd <= threshold).astype(float)
     y[fwd.isna()] = np.nan
-
     return y
 
 
@@ -83,10 +74,11 @@ class CrashModel:
         self,
         horizon: int = 21,
         threshold: float = -0.05,
-        kind: str = "blend",          # "logit", "gbm", or "blend"
+        kind: str = "logit",
         min_obs: int = 1000,
-        alpha: float = 0.5,
-        m_min: float = 0.3,
+        alpha: float = 0.4,       # Softer than 0.5 since options now carry tail convexity
+        m_min: float = 0.50,      # Applied to equities only; higher floor avoids post-crash whipsaw
+        sample_stride: int = 5,   # Weekly subsampling reduces 21-day overlap autocorrelation
     ) -> None:
         assert kind in ("logit", "gbm", "blend")
         self.horizon = horizon
@@ -95,44 +87,45 @@ class CrashModel:
         self.min_obs = min_obs
         self.alpha = alpha
         self.m_min = m_min
+        self.sample_stride = max(1, sample_stride)
 
         self.models: list = []
+        self.calibrator = None
         self.cols: list[str] | None = None
         self.base_rate: float | None = None
         self.n_train = 0
         self.train_auc: float | None = None
 
-    # ------------------------------------------------------------------------------------------
-
     def _make_models(self) -> list:
-        from sklearn.ensemble import HistGradientBoostingClassifier
-        from sklearn.linear_model import LogisticRegression
-        from sklearn.pipeline import make_pipeline
-        from sklearn.preprocessing import StandardScaler
-
         models = []
-
         if self.kind in ("logit", "blend"):
             models.append(
                 make_pipeline(
                     StandardScaler(),
-                    LogisticRegression(C=0.3, max_iter=1000),
+                    LogisticRegression(C=0.2, max_iter=1000),
                 )
             )
-
         if self.kind in ("gbm", "blend"):
             models.append(
                 HistGradientBoostingClassifier(
                     max_depth=3,
                     learning_rate=0.05,
-                    max_iter=120,
-                    min_samples_leaf=60,
-                    l2_regularization=2.0,
+                    max_iter=100,
+                    min_samples_leaf=40,
+                    l2_regularization=3.0,
                     random_state=0,
                 )
             )
-
         return models
+
+    def _raw_proba(self, models: list, xv: np.ndarray) -> np.ndarray:
+        return np.mean([m.predict_proba(xv)[:, 1] for m in models], axis=0)
+
+    def _calibrated_proba(self, xv: np.ndarray) -> np.ndarray:
+        raw = self._raw_proba(self.models, xv)
+        if self.calibrator is None:
+            return raw
+        return self.calibrator.predict_proba(_logit(raw))[:, 1]
 
     def fit(
         self,
@@ -140,12 +133,7 @@ class CrashModel:
         vix: pd.Series,
         tlt: pd.Series | None = None,
     ) -> bool:
-        try:
-            from sklearn.metrics import roc_auc_score
-            models = self._make_models()
-        except Exception:
-            return False
-
+        final_models = self._make_models()
         x = build_features(spx, vix, tlt)
         y = build_labels(spx, self.horizon, self.threshold)
         data = x.join(y.rename("y")).dropna()
@@ -154,53 +142,93 @@ class CrashModel:
             return False
 
         cols = [c for c in data.columns if c != "y"]
-        xv = data[cols].to_numpy(dtype=float)
-        yv = data["y"].to_numpy(dtype=float)
+        xv_all = data[cols].to_numpy(dtype=float)
+        yv_all = data["y"].to_numpy(dtype=float)
 
-        for m in models:
-            m.fit(xv, yv)
+        # Purged expanding-window out-of-fold predictions for Platt calibration.
+        n = len(data)
+        n_splits = 4
+        edges = np.linspace(int(n * 0.4), n, n_splits + 1, dtype=int)
+        oof_p, oof_y = [], []
 
-        self.models = models
+        for k in range(n_splits):
+            val_start, val_end = edges[k], edges[k + 1]
+            tr_end = val_start - self.horizon
+            if tr_end < 200 or val_end <= val_start:
+                continue
+
+            tr_idx = np.arange(0, tr_end, self.sample_stride)
+            y_tr = yv_all[tr_idx]
+            if len(np.unique(y_tr)) < 2:
+                continue
+
+            fold_models = self._make_models()
+            for m in fold_models:
+                m.fit(xv_all[tr_idx], y_tr)
+
+            p_val = self._raw_proba(fold_models, xv_all[val_start:val_end])
+            oof_p.append(p_val)
+            oof_y.append(yv_all[val_start:val_end])
+
+        calibrator = None
+        if oof_p:
+            cal_x = _logit(np.concatenate(oof_p))
+            cal_y = np.concatenate(oof_y)
+            if len(cal_y) >= 150 and len(np.unique(cal_y)) == 2:
+                calibrator = LogisticRegression(C=1.0, max_iter=500)
+                calibrator.fit(cal_x, cal_y)
+
+        # Fit final base models on strided full training history.
+        full_idx = np.arange(0, n, self.sample_stride)
+        if len(np.unique(yv_all[full_idx])) < 2:
+            full_idx = np.arange(0, n)
+
+        for m in final_models:
+            m.fit(xv_all[full_idx], yv_all[full_idx])
+
+        self.models = final_models
+        self.calibrator = calibrator
         self.cols = cols
-        self.base_rate = float(yv.mean())
-        self.n_train = int(len(data))
+        self.base_rate = float(yv_all.mean())
+        self.n_train = int(len(full_idx))
 
-        p = self._proba(xv)
-        self.train_auc = float(roc_auc_score(yv, p))
-
+        p_in = self._calibrated_proba(xv_all)
+        self.train_auc = float(roc_auc_score(yv_all, p_in))
         return True
 
-    def _proba(self, xv: np.ndarray) -> np.ndarray:
-        ps = [m.predict_proba(xv)[:, 1] for m in self.models]
-
-        return np.mean(ps, axis=0)
-
-    def predict(
+    def predict_regime(
         self,
         spx: pd.Series,
         vix: pd.Series,
         tlt: pd.Series | None = None,
-    ) -> float | None:
-        if not self.models or self.cols is None:
-            return None
-
+    ) -> dict:
+        """Return calibrated crash probability plus VRP and VIX z-score."""
+        out = {"p": None, "vrp": None, "vix_z": None}
         tail = spx.dropna().tail(FEATURE_TAIL)
         x = build_features(tail, vix, tlt)
-
         if x.empty:
-            return None
+            return out
 
-        row = x.iloc[-1].reindex(self.cols)
+        last = x.iloc[-1]
+        if pd.notna(last.get("vrp")):
+            out["vrp"] = float(last["vrp"])
+        if pd.notna(last.get("vix_z")):
+            out["vix_z"] = float(last["vix_z"])
 
+        if not self.models or self.cols is None:
+            return out
+
+        row = last.reindex(self.cols)
         if row.isna().any():
-            return None
+            return out
 
-        return float(self._proba(row.to_numpy(dtype=float).reshape(1, -1))[0])
+        out["p"] = float(self._calibrated_proba(row.to_numpy(dtype=float).reshape(1, -1))[0])
+        return out
 
-    def scale(self, p: float | None) -> float:
+    def scale_equity(self, p: float | None) -> float:
+        """Equity-only de-risking multiplier; bonds and commodities remain unscaled."""
         if p is None or self.base_rate is None or p <= 0:
             return 1.0
-
         return float(np.clip((self.base_rate / p) ** self.alpha, self.m_min, 1.0))
 
 
@@ -211,12 +239,6 @@ def evaluate_predictions(
     threshold: float,
     base_rate: float,
 ) -> dict | None:
-    """Out-of-sample AUC and Brier skill for logged live predictions."""
-    try:
-        from sklearn.metrics import roc_auc_score
-    except Exception:
-        return None
-
     y = build_labels(spx, horizon, threshold)
     d = pd.concat([preds.rename("p"), y.rename("y")], axis=1).dropna()
 
