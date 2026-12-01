@@ -175,8 +175,11 @@ class CrashModel:
             cal_x = _logit(np.concatenate(oof_p))
             cal_y = np.concatenate(oof_y)
             if len(cal_y) >= 150 and len(np.unique(cal_y)) == 2:
-                calibrator = LogisticRegression(C=1.0, max_iter=500)
-                calibrator.fit(cal_x, cal_y)
+                cand = LogisticRegression(C=1.0, max_iter=500)
+                cand.fit(cal_x, cal_y)
+                # Guard against negative slope inverting model probabilities.
+                if float(cand.coef_[0, 0]) > 0.0:
+                    calibrator = cand
 
         # Fit final base models on strided full training history.
         full_idx = np.arange(0, n, self.sample_stride)

@@ -1,10 +1,12 @@
-"""Options overlay selection, sizing, and lifecycle management (no QC dependency)."""
-
 from AlgorithmImports import *
-# Options overlay selection, sizing, and lifecycle management.
+# Risk-defined SPY put credit spread overlay for positive-carry VRP harvesting.
 
 from dataclasses import dataclass
 import math
+import numpy as np
+import pandas as pd
+
+TRADING_DAYS = 252
 
 
 @dataclass(frozen=True)
@@ -20,14 +22,14 @@ class OptionQuote:
 
     @property
     def mid(self) -> float:
-        if self.bid > 0 and self.ask > 0:
+        if self.bid > 0.0 and self.ask > 0.0:
             return 0.5 * (self.bid + self.ask)
         return max(self.bid, self.ask, 0.0)
 
     @property
     def spread_pct(self) -> float:
         m = self.mid
-        if m <= 0 or self.ask <= 0:
+        if m <= 0.0 or self.ask <= 0.0:
             return 1.0
         return (self.ask - self.bid) / m
 
@@ -44,12 +46,12 @@ def bs_delta(
     iv: float,
     right: str,
 ) -> float:
-    """Black-Scholes delta fallback when chain Greeks are missing or zero."""
     t = max(dte, 1) / 365.0
     sigma = max(iv, 0.05)
-    d1 = (math.log(max(spot, 1e-6) / max(strike, 1e-6)) + (rate + 0.5 * sigma * sigma) * t) / (
-        sigma * math.sqrt(t)
-    )
+    d1 = (
+        math.log(max(spot, 1e-6) / max(strike, 1e-6))
+        + (rate + 0.5 * sigma * sigma) * t
+    ) / (sigma * math.sqrt(t))
     nd1 = _norm_cdf(d1)
     return nd1 if right == "call" else nd1 - 1.0
 
@@ -57,7 +59,7 @@ def bs_delta(
 def effective_delta(q: OptionQuote, spot: float, rate: float = 0.03) -> float:
     if q.delta is not None and abs(q.delta) > 1e-4:
         return float(q.delta)
-    iv = q.iv if (q.iv is not None and q.iv > 0.02) else 0.20
+    iv = q.iv if (q.iv is not None and q.iv > 0.02) else 0.18
     return bs_delta(spot, q.strike, q.dte, rate, iv, q.right)
 
 
@@ -69,10 +71,10 @@ def pick_contract_by_delta(
     max_dte: int,
     spot: float,
     rate: float = 0.03,
-    max_spread_pct: float = 0.25,
+    max_spread_pct: float = 0.20,
     exact_dte: int | None = None,
 ) -> OptionQuote | None:
-    """Pick the most liquid contract in the DTE window closest to target_delta."""
+    """Pick the closest-delta liquid contract inside the DTE window."""
     candidates = [
         q for q in quotes
         if q.right == right
@@ -83,147 +85,137 @@ def pick_contract_by_delta(
     if not candidates:
         return None
 
-    target_dte = 0.5 * (min_dte + max_dte) if exact_dte is None else exact_dte
+    target_dte = 0.5 * (min_dte + max_dte) if exact_dte is None else float(exact_dte)
     return min(
         candidates,
         key=lambda q: (
             abs(effective_delta(q, spot, rate) - target_delta)
-            + 0.001 * abs(q.dte - target_dte)
+            + 0.001 * abs(float(q.dte) - target_dte)
         ),
     )
 
 
-def plan_tail_hedge(
+def compute_vrp_regime(spx: pd.Series, vix: pd.Series) -> dict:
+    """Compute trend, VRP (VIX/100 - 21d realized vol), and VIX spike guard."""
+    out = {
+        "above_ma100": False,
+        "vrp": None,
+        "vix": None,
+        "vix_chg5": None,
+    }
+    s = spx.dropna()
+    v = vix.dropna()
+    if len(s) < 105 or len(v) < 10:
+        return out
+
+    last_spx = float(s.iloc[-1])
+    ma100 = float(s.iloc[-100:].mean())
+    r = np.log(s).diff().dropna()
+    if len(r) < 21:
+        return out
+
+    vol21 = float(r.iloc[-21:].std()) * math.sqrt(TRADING_DAYS)
+    vix_now = float(v.iloc[-1])
+    vix_5 = float(v.iloc[-6]) if len(v) >= 6 else vix_now
+
+    out["above_ma100"] = last_spx > ma100
+    out["vrp"] = (vix_now / 100.0) - vol21
+    out["vix"] = vix_now
+    out["vix_chg5"] = math.log(max(vix_now, 1e-6) / max(vix_5, 1e-6))
+    return out
+
+
+def plan_put_credit_spread(
     quotes: list[OptionQuote],
     spot: float,
-    equity_notional: float,
     portfolio_equity: float,
-    crash_prob: float | None,
-    base_rate: float | None,
-    vix_z: float | None,
+    regime: dict,
     rate: float = 0.03,
-    annual_budget_pct: float = 0.02,
-    base_coverage: float = 0.25,
-    max_coverage: float = 0.80,
+    max_loss_pct: float = 0.08,
+    min_vrp: float = 0.02,
+    max_vix: float = 30.0,
+    max_vix_chg5: float = 0.25,
+    min_credit_to_width: float = 0.12,
 ) -> dict | None:
-    """Design a SPY put or put-spread hedge sized to equity sleeve notional and premium budget."""
-    if spot <= 0 or equity_notional <= 0 or portfolio_equity <= 0:
+    """Build a 30-45 DTE -25d/-10d SPY put credit spread when trend is up and VRP is rich."""
+    if spot <= 0.0 or portfolio_equity <= 0.0 or not quotes:
         return None
 
-    # Scale hedge coverage up smoothly when calibrated crash probability exceeds base rate.
-    coverage = base_coverage
-    if crash_prob is not None and base_rate is not None and base_rate > 0:
-        ratio = max(0.0, crash_prob / base_rate - 1.0)
-        coverage = min(max_coverage, base_coverage + 0.35 * ratio)
+    vrp = regime.get("vrp")
+    vix = regime.get("vix")
+    vix_chg5 = regime.get("vix_chg5")
+
+    # Entry gates: uptrend + rich VRP + calm VIX (do not step in front of vol spikes).
+    if not regime.get("above_ma100", False):
+        return None
+    if vrp is None or float(vrp) < min_vrp:
+        return None
+    if vix is None or float(vix) > max_vix:
+        return None
+    if vix_chg5 is None or float(vix_chg5) > max_vix_chg5:
+        return None
+
+    short_put = pick_contract_by_delta(
+        quotes,
+        right="put",
+        target_delta=-0.25,
+        min_dte=30,
+        max_dte=45,
+        spot=spot,
+        rate=rate,
+    )
+    if short_put is None:
+        return None
 
     long_put = pick_contract_by_delta(
-        quotes, right="put", target_delta=-0.25, min_dte=45, max_dte=75, spot=spot, rate=rate
+        quotes,
+        right="put",
+        target_delta=-0.10,
+        min_dte=30,
+        max_dte=45,
+        spot=spot,
+        rate=rate,
+        exact_dte=short_put.dte,
     )
-    if long_put is None:
+    if long_put is None or long_put.strike >= short_put.strike:
         return None
 
-    # Switch to a put spread when VIX is elevated to cap skew/vega cost.
-    short_put = None
-    if vix_z is not None and vix_z > 0.5:
-        short_put = pick_contract_by_delta(
-            quotes,
-            right="put",
-            target_delta=-0.10,
-            min_dte=45,
-            max_dte=75,
-            spot=spot,
-            rate=rate,
-            exact_dte=long_put.dte,
-        )
-        if short_put is not None and short_put.strike >= long_put.strike:
-            short_put = None
-
-    net_debit = long_put.mid - (short_put.mid if short_put is not None else 0.0)
-    if net_debit <= 0.05:
+    width = short_put.strike - long_put.strike
+    net_credit = short_put.mid - long_put.mid
+    if width <= 0.0 or net_credit <= 0.20:
+        return None
+    if (net_credit / width) < min_credit_to_width:
         return None
 
-    # Size by target equity notional coverage, capped by annualized hedge budget.
-    notional_contracts = int((equity_notional * coverage) // (100.0 * spot))
-    period_budget = portfolio_equity * annual_budget_pct * (long_put.dte / 365.0)
-    budget_contracts = int(period_budget // (100.0 * net_debit))
-    qty = min(notional_contracts, budget_contracts)
+    max_loss_per_contract = (width - net_credit) * 100.0
+    if max_loss_per_contract <= 0.0:
+        return None
 
+    qty = int((portfolio_equity * max_loss_pct) // max_loss_per_contract)
     if qty <= 0:
         return None
 
     return {
-        "long_put": long_put,
         "short_put": short_put,
+        "long_put": long_put,
         "qty": qty,
-        "coverage": coverage,
-        "net_debit": net_debit,
+        "net_credit": net_credit,
+        "width": width,
     }
 
 
-def should_close_tail_hedge(
+def should_close_put_credit_spread(
     dte: int,
-    long_delta: float,
-    unrealized_pnl_pct: float,
+    pnl_pct: float,
+    above_ma100: bool,
 ) -> tuple[bool, str]:
-    """Monetize crash gains early or roll before peak theta decay."""
-    if dte <= 21:
-        return True, "roll_dte"
-    if abs(long_delta) >= 0.55 or unrealized_pnl_pct >= 1.00:
-        return True, "monetize_gain"
-    return False, ""
-
-
-def plan_covered_call(
-    quotes: list[OptionQuote],
-    spot: float,
-    shares_held: int,
-    trend_score: float,
-    vrp: float | None,
-    crash_prob: float | None,
-    base_rate: float | None,
-    rate: float = 0.03,
-) -> dict | None:
-    """Write strictly covered OTM calls when VRP is rich and trend is not breaking out."""
-    max_contracts = int(shares_held // 100)
-    if max_contracts <= 0 or spot <= 0:
-        return None
-
-    # Gate 1: Only sell vol when implied vol exceeds realized vol by >= 1.5 vol points.
-    if vrp is None or vrp < 0.015:
-        return None
-
-    # Gate 2: Avoid capping strong breakouts (>0.85) or writing in weak/choppy downtrends (<0.25).
-    if trend_score < 0.25 or trend_score > 0.85:
-        return None
-
-    # Gate 3: Pause short calls when crash probability is elevated.
-    if crash_prob is not None and base_rate is not None and crash_prob > 1.25 * base_rate:
-        return None
-
-    call = pick_contract_by_delta(
-        quotes, right="call", target_delta=0.18, min_dte=25, max_dte=45, spot=spot, rate=rate
-    )
-    if call is None:
-        return None
-
-    # Write on 50% of shares in stronger uptrends, 100% in sideways-to-moderate trends.
-    write_ratio = 0.50 if trend_score > 0.65 else 1.00
-    qty = max(1, int(max_contracts * write_ratio))
-    qty = min(qty, max_contracts)
-
-    return {"short_call": call, "qty": qty}
-
-
-def should_close_covered_call(
-    dte: int,
-    unrealized_pnl_pct: float,
-    trend_score: float,
-) -> tuple[bool, str]:
-    """Take profits early, avoid pin/assignment risk, or lift cap on strong breakouts."""
-    if dte <= 10:
-        return True, "roll_dte"
-    if unrealized_pnl_pct >= 0.70:
+    """Take profit at 50% credit, exit before gamma week, stop at -1.5x credit, or cut on breakdown."""
+    if pnl_pct >= 0.50:
         return True, "take_profit"
-    if trend_score > 0.90:
-        return True, "breakout_lift"
+    if dte <= 14:
+        return True, "exit_dte"
+    if pnl_pct <= -1.50:
+        return True, "stop_loss"
+    if (not above_ma100) and pnl_pct < 0.0:
+        return True, "trend_break"
     return False, ""
